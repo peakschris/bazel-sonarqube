@@ -3,7 +3,10 @@ load("//:defs.bzl", "sonarqube_coverage_generator_binary")
 
 bzl_library(
     name = "bzl",
-    srcs = ["defs.bzl"],
+    srcs = [
+        "defs.bzl",
+        "msbuild.bzl",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         "@bazel_skylib//lib:versions",
@@ -13,7 +16,9 @@ bzl_library(
 
 exports_files([
     "defs.bzl",
+    "msbuild.bzl",
     "sonar-project.properties.tpl",
+    "sonarqube_msbuild_block.sh.tpl",
 ])
 
 sonarqube_coverage_generator_binary()

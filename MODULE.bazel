@@ -7,6 +7,7 @@ module(
 
 bazel_dep(name = "bazel_skylib", version = "1.7.1", repo_name = "bazel_skylib")
 bazel_dep(name = "rules_java", version = "8.11.0")
+bazel_dep(name = "platforms", version = "0.0.10")
 
 bazel_dep(
     name = "stardoc",
@@ -20,3 +21,14 @@ use_repo(non_module_dependencies, "bazel_version", "org_sonarsource_scanner_cli_
 
 remote_coverage_tools_extension = use_extension("@bazel_tools//tools/test:extensions.bzl", "remote_coverage_tools_extension")
 use_repo(remote_coverage_tools_extension, "remote_coverage_tools")
+
+
+bazel_dep(name = "rules_msbuild", version = "0.0.18")
+RULES_MSBUILD_TAG = "760e41a918e22d4675327d9cc8f4f907029949db"
+RULES_MSBUILD_INTEGRITY = "sha256-laCXNdZvvkUBCgBZRIP9o2tl6sJzSwv5PIdRJRwQatQ="
+archive_override(
+    strip_prefix = "rules_msbuild-" + RULES_MSBUILD_TAG,
+    integrity = RULES_MSBUILD_INTEGRITY,
+    module_name = "rules_msbuild",
+    urls = ["https://github.com/peakschris/rules_msbuild/archive/" + RULES_MSBUILD_TAG + ".zip"],
+)

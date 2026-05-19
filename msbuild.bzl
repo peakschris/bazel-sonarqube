@@ -44,6 +44,77 @@ def build_msbuild_info(ctx):
     if not csproj_files or not ctx.attr.dotnet or not ctx.attr.sonar_scanner_msbuild:
         return None, ctx.runfiles(files = [])
 
+def collect_csproj_files(ctx):
+    """Collect .csproj files and target labels from an _sq_project rule context.
+
+    Returns a (csproj_files list, bazel_targets list) tuple.
+    Used when dotnet is not provided at sq_project level but will be supplied
+    by the parent sonarqube rule.
+    """
+    if not ctx.attr.msbuild_targets:
+        return [], []
+
+    csproj_files = []
+    for t in ctx.attr.msbuild_targets:
+        for f in t[OutputGroupInfo]._sq_csproj.to_list():
+            csproj_files.append(f)
+
+    bazel_targets = [
+        "//%s:%s" % (t.label.package, t.label.name)
+        for t in ctx.attr.msbuild_targets
+    ]
+    return csproj_files, bazel_targets
+
+def build_msbuild_info_from_parent(ctx, csproj_files, bazel_target_labels):
+    """Build SqMsbuildInfo using dotnet/scanner attrs from the sonarqube rule context.
+
+    This allows dotnet, dotnet_sdk, and sonar_scanner_msbuild to be defined once
+    on the sonarqube rule rather than repeated on every sq_project module.
+
+    Args:
+        ctx: sonarqube rule context with dotnet, dotnet_sdk, sonar_scanner_msbuild attrs.
+        csproj_files: list of .csproj File objects collected from modules.
+        bazel_target_labels: list of Bazel target label strings.
+
+    Returns a (SqMsbuildInfo | None, runfiles) tuple.
+    """
+    if not csproj_files or not ctx.attr.dotnet or not ctx.attr.sonar_scanner_msbuild:
+        return None, ctx.runfiles(files = [])
+
+    dotnet_file = ctx.files.dotnet[0]
+
+    if NuGetPackageVersionInfo in ctx.attr.sonar_scanner_msbuild:
+        pkg_files = ctx.attr.sonar_scanner_msbuild[NuGetPackageVersionInfo].all_files.to_list()
+        pkg_dlls = [f for f in pkg_files if f.basename == "SonarScanner.MSBuild.dll"]
+        if not pkg_dlls:
+            pkg_dlls = [f for f in pkg_files if f.extension == "dll" and "SonarScanner" in f.basename and "MSBuild" in f.basename]
+        if not pkg_dlls:
+            fail("sonar_scanner_msbuild: no SonarScanner.MSBuild.dll found in NuGet package")
+        scanner_file = pkg_dlls[0]
+        scanner_runfiles = ctx.runfiles(files = pkg_files)
+    else:
+        scanner_file = ctx.files.sonar_scanner_msbuild[0]
+        scanner_runfiles = ctx.attr.sonar_scanner_msbuild[DefaultInfo].default_runfiles
+
+    sdk_files = []
+    for t in ctx.attr.dotnet_sdk:
+        sdk_files += t[DefaultInfo].files.to_list()
+
+    msbuild_info = SqMsbuildInfo(
+        csproj_files = depset(csproj_files),
+        bazel_targets = bazel_target_labels,
+        dotnet = dotnet_file,
+        sonar_scanner_msbuild = scanner_file,
+        sonar_scanner_msbuild_runfiles = scanner_runfiles,
+        dotnet_runfiles = ctx.attr.dotnet[DefaultInfo].default_runfiles,
+    )
+    extra_runfiles = (
+        ctx.runfiles(files = csproj_files + [dotnet_file, scanner_file] + sdk_files)
+            .merge(scanner_runfiles)
+            .merge(ctx.attr.dotnet[DefaultInfo].default_runfiles)
+    )
+    return msbuild_info, extra_runfiles
+
     dotnet_file = ctx.files.dotnet[0]
 
     # sonar_scanner_msbuild accepts either a NuGetPackageVersionInfo target

@@ -5,6 +5,7 @@ Rules to analyse Bazel projects with SonarQube.
 load("@bazel_version//:bazel_version.bzl", "bazel_version")
 load("@bazel_skylib//lib:versions.bzl", "versions")
 load("@rules_java//java:defs.bzl", "java_binary")
+load(":msbuild.bzl", "build_msbuild_info", "build_msbuild_info_from_parent", "collect_csproj_files", "generate_msbuild_script", "msbuild_csproj_aspect")
 
 def sonarqube_coverage_generator_binary(name = None):
     if versions.is_at_least(threshold = "2.1.0", version = bazel_version):
@@ -32,6 +33,9 @@ SqProjectInfo = provider(
     fields = {
         "srcs": "main sources",
         "test_srcs": "test sources",
+        "msbuild_info": "SqMsbuildInfo or None",
+        "csproj_files": "list of .csproj File objects when msbuild_targets set but dotnet not provided, else []",
+        "bazel_targets": "list of Bazel target label strings when msbuild_targets set but dotnet not provided, else []",
     },
 )
 
@@ -181,6 +185,7 @@ def _sonarqube_impl(ctx):
         module_runfiles = module_runfiles.merge(module[DefaultInfo].default_runfiles)
 
     src_paths = []
+    msbuild_infos = []
     for t in ctx.attr.srcs:
         for f in t[DefaultInfo].files.to_list():
             src_paths.append(f.short_path)
@@ -199,19 +204,60 @@ def _sonarqube_impl(ctx):
             for f in t[DefaultInfo].files.to_list():
                 test_src_paths.append(f.short_path)
 
-    ctx.actions.write(
-        output = ctx.outputs.executable,
-        content = _sonarqube_template.format(
+        if module[SqProjectInfo].msbuild_info != None:
+            msbuild_infos.append(module[SqProjectInfo].msbuild_info)
+
+    # Build a combined msbuild_info from parent-level dotnet for all modules
+    # that expose csproj_files but have no module-level msbuild_info.
+    if ctx.attr.dotnet and ctx.attr.sonar_scanner_msbuild:
+        parent_csproj = []
+        parent_targets = []
+        for module in ctx.attr.modules.keys():
+            parent_csproj += module[SqProjectInfo].csproj_files
+            parent_targets += module[SqProjectInfo].bazel_targets
+        if parent_csproj:
+            parent_mi, _parent_rf = build_msbuild_info_from_parent(ctx, parent_csproj, parent_targets)
+            if parent_mi != None:
+                msbuild_infos.append(parent_mi)
+
+    script_file = ctx.actions.declare_file(ctx.label.name + ".sh")
+    if msbuild_infos:
+        generate_msbuild_script(
+            ctx,
+            msbuild_infos,
+            ctx.file.sonarqube_msbuild_block_template,
+            sq_properties_file,
+            ctx.executable.sonar_scanner,
+            script_file,
+        )
+    else:
+        script_content = _sonarqube_template.format(
             sq_properties_file = sq_properties_file.short_path,
             sonar_scanner = ctx.executable.sonar_scanner.short_path,
             srcs = " ".join(src_paths),
             test_srcs = " ".join(test_src_paths),
-        ),
-        is_executable = True,
-    )
+        )
+        ctx.actions.write(
+            output = script_file,
+            content = script_content,
+            is_executable = True,
+        )
+
+    # Merge runfiles from all msbuild modules
+    msbuild_runfiles = ctx.runfiles(files = [])
+    for mi in msbuild_infos:
+        msbuild_runfiles = msbuild_runfiles \
+            .merge(ctx.runfiles(files = mi.csproj_files.to_list() + [mi.dotnet, mi.sonar_scanner_msbuild])) \
+            .merge(mi.dotnet_runfiles) \
+            .merge(mi.sonar_scanner_msbuild_runfiles)
 
     return [DefaultInfo(
-        runfiles = ctx.runfiles(files = [ctx.executable.sonar_scanner] + ctx.files.scm_info).merge(ctx.attr.sonar_scanner[DefaultInfo].default_runfiles).merge(local_runfiles).merge(module_runfiles),
+        files = depset([script_file]),
+        runfiles = ctx.runfiles(files = [script_file, ctx.executable.sonar_scanner] + ctx.files.scm_info)
+            .merge(ctx.attr.sonar_scanner[DefaultInfo].default_runfiles)
+            .merge(local_runfiles)
+            .merge(module_runfiles)
+            .merge(msbuild_runfiles),
     )]
 
 _COMMON_ATTRS = dict(dict(), **{
@@ -228,16 +274,34 @@ _COMMON_ATTRS = dict(dict(), **{
     "sq_properties": attr.output(),
 })
 
-_sonarqube = rule(
+_sonarqube_script = rule(
     attrs = dict(_COMMON_ATTRS, **{
         "coverage_report": attr.label(allow_single_file = True, mandatory = False),
         "scm_info": attr.label_list(allow_files = True),
         "sonar_scanner": attr.label(executable = True, default = "@bazel_sonarqube//:sonar_scanner", cfg = "host"),
+        "sonarqube_msbuild_block_template": attr.label(
+            allow_single_file = True,
+            default = "@bazel_sonarqube//:sonarqube_msbuild_block.sh.tpl",
+            doc = "Template file for the per-module MSBuild scanner bash block.",
+        ),
+        "dotnet": attr.label(
+            default = None,
+            allow_files = True,
+            doc = "Shared dotnet binary for all MSBuild modules. Use @dotnet_sdk_net10//:dotnet.",
+        ),
+        "dotnet_sdk": attr.label_list(
+            default = [],
+            allow_files = True,
+            doc = "Shared SDK filegroups (e.g. @dotnet_sdk_net10//:fxr).",
+        ),
+        "sonar_scanner_msbuild": attr.label(
+            default = None,
+            doc = "Shared dotnet-sonarscanner tool for all MSBuild modules. E.g. @nuget_deps//dotnet-sonarscanner:11.2.0.",
+        ),
     }),
     fragments = ["jvm"],
     host_fragments = ["jvm"],
     implementation = _sonarqube_impl,
-    executable = True,
 )
 
 def sonarqube(
@@ -253,6 +317,9 @@ def sonarqube(
         test_targets = [],
         test_reports = [],
         modules = {},
+        dotnet = None,
+        dotnet_sdk = [],
+        sonar_scanner_msbuild = None,
         sonar_scanner = "@bazel_sonarqube//:sonar_scanner",
         sq_properties_template = "@bazel_sonarqube//:sonar-project.properties.tpl",
         tags = [],
@@ -306,8 +373,8 @@ def sonarqube(
         tags: Bazel target tags, e.g. `["manual"]`.
         visibility: Bazel target visibility, e.g. `["//visibility:public"]`.
     """
-    _sonarqube(
-        name = name,
+    _sonarqube_script(
+        name = name + "_script",
         project_key = project_key,
         project_name = project_name,
         scm_info = scm_info,
@@ -320,25 +387,74 @@ def sonarqube(
         test_reports = test_reports,
         coverage_report = coverage_report,
         sonar_scanner = sonar_scanner,
+        dotnet = dotnet,
+        dotnet_sdk = dotnet_sdk,
+        sonar_scanner_msbuild = sonar_scanner_msbuild,
         sq_properties_template = sq_properties_template,
         sq_properties = "sonar-project.properties",
         tags = tags,
+        testonly = kwargs.get("testonly", False),
+    )
+    native.sh_binary(
+        name = name,
+        srcs = [":" + name + "_script"],
+        data = [":" + name + "_script"],
+        tags = tags,
         visibility = visibility,
-        **kwargs
+        testonly = kwargs.get("testonly", False),
     )
 
 def _sq_project_impl(ctx):
     local_runfiles = _build_sonar_project_properties(ctx, ctx.outputs.sq_properties, "sq_project")
+
+    msbuild_info, msbuild_runfiles = build_msbuild_info(ctx)
+    if msbuild_info != None:
+        local_runfiles = local_runfiles.merge(msbuild_runfiles)
+    if ctx.files.msbuild_data:
+        local_runfiles = local_runfiles.merge(ctx.runfiles(files = ctx.files.msbuild_data))
+
+    # Expose csproj_files and bazel_targets so the parent sonarqube rule can
+    # build SqMsbuildInfo when dotnet is defined at the sonarqube level.
+    csproj_files, bazel_targets = ([], []) if msbuild_info != None else collect_csproj_files(ctx)
 
     return [DefaultInfo(
         runfiles = local_runfiles,
     ), SqProjectInfo(
         srcs = ctx.attr.srcs,
         test_srcs = ctx.attr.test_srcs,
+        msbuild_info = msbuild_info,
+        csproj_files = csproj_files,
+        bazel_targets = bazel_targets,
     )]
 
 _sq_project = rule(
-    attrs = _COMMON_ATTRS,
+    attrs = dict(_COMMON_ATTRS, **{
+        "msbuild_targets": attr.label_list(
+            default = [],
+            aspects = [msbuild_csproj_aspect],
+            doc = "msbuild_binary/msbuild_test targets whose .csproj files will be built during scanning.",
+        ),
+        "dotnet": attr.label(
+            default = None,
+            allow_files = True,
+            doc = "The dotnet binary filegroup. Use @dotnet_sdk_net10//:dotnet.",
+        ),
+        "dotnet_sdk": attr.label_list(
+            default = [],
+            allow_files = True,
+            doc = "Additional SDK filegroups required at runtime (e.g. @dotnet_sdk_net10//:fxr). " +
+                  "These files are added to runfiles so dotnet can resolve its host framework.",
+        ),
+        "sonar_scanner_msbuild": attr.label(
+            default = None,
+            doc = "The dotnet-sonarscanner nuget version target or file label. E.g. @nuget_deps//dotnet-sonarscanner:11.2.0.",
+        ),
+        "msbuild_data": attr.label_list(
+            default = [],
+            allow_files = True,
+            doc = "Extra files placed in runfiles for MSBuild execution (e.g. native DLLs referenced via HintPath).",
+        ),
+    }),
     implementation = _sq_project_impl,
 )
 
@@ -353,6 +469,11 @@ def sq_project(
         test_targets = [],
         test_reports = [],
         modules = {},
+        msbuild_targets = [],
+        msbuild_data = [],
+        dotnet = None,
+        dotnet_sdk = [],
+        sonar_scanner_msbuild = None,
         sq_properties_template = "@bazel_sonarqube//:sonar-project.properties.tpl",
         tags = [],
         visibility = [],
@@ -407,6 +528,11 @@ def sq_project(
         test_targets = test_targets,
         test_reports = test_reports,
         modules = modules,
+        msbuild_targets = msbuild_targets,
+        msbuild_data = msbuild_data,
+        dotnet = dotnet,
+        dotnet_sdk = dotnet_sdk,
+        sonar_scanner_msbuild = sonar_scanner_msbuild,
         sq_properties_template = sq_properties_template,
         sq_properties = "sonar-project.properties",
         tags = tags,
